@@ -101,10 +101,9 @@ function nextCard(db, models, did, today) {
 }
 
 // Simplified scheduler (no learning steps). grade: 1 again, 2 hard, 3 good, 4 easy.
-function applyAnswer(db, card, grade, today) {
-  const isNew = card.type === 0;
+function schedule(card, grade) {
   let { ivl, factor, lapses } = card;
-  if (isNew) {
+  if (card.type === 0) {
     ivl = grade === 4 ? 4 : 1;
     factor = 2500;
   } else if (grade === 1) {
@@ -116,6 +115,18 @@ function applyAnswer(db, card, grade, today) {
   } else {
     ivl = Math.max(ivl + 1, Math.floor((ivl * factor) / 1000 * 1.3)); factor += 150;
   }
+  return { ivl, factor, lapses };
+}
+
+function fmtIvl(d) {
+  if (d < 30) return d + ' 天';
+  if (d < 365) return Math.round(d / 30) + ' 個月';
+  return (d / 365).toFixed(1) + ' 年';
+}
+
+function applyAnswer(db, card, grade, today) {
+  const isNew = card.type === 0;
+  const { ivl, factor, lapses } = schedule(card, grade);
   const now = Date.now();
   db.run(`UPDATE cards SET type = 2, queue = 2, due = ?, ivl = ?, factor = ?,
           reps = reps + 1, lapses = ?, mod = ?, usn = -1 WHERE id = ?`,
@@ -195,9 +206,20 @@ function esc(s) {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-function setHeader(text, buttons = '') {
-  titleEl.textContent = text;
-  actions.innerHTML = buttons;
+function setHeader(title, { back = null, sub = '' } = {}) {
+  titleEl.textContent = title;
+  $('#sub').textContent = sub;
+  const b = $('#back');
+  b.hidden = !back;
+  b.dataset.act = back || '';
+}
+
+// The bottom bar is the one place for the primary action(s) of every screen.
+function setBar(html) {
+  const bar = $('#bar');
+  bar.innerHTML = html;
+  bar.hidden = !html;
+  document.body.classList.toggle('hasbar', !!html);
 }
 
 function toast(msg) {
@@ -215,6 +237,7 @@ function go(r) {
 
 async function render() {
   try {
+    view.scrollTop = 0;
     if (route.name === 'home') await renderHome();
     else if (route.name === 'decks') renderDecks();
     else if (route.name === 'review') renderReview();
@@ -227,49 +250,61 @@ async function render() {
 async function renderHome() {
   const list = ((await tx('readonly', (s) => s.getAll())) || [])
     .sort((a, b) => (a.added || 0) - (b.added || 0));
-  setHeader('AnkiLite', '<button data-act="import">匯入</button>');
+  setHeader('AnkiLite', { sub: list.length ? `${list.length} 個牌組檔` : '' });
   view.innerHTML = list.length
     ? `<ul class="list">${list.map((c) => `
         <li>
-          <button class="row" data-act="open" data-id="${esc(c.id)}"><span>${esc(c.name)}</span><span class="chev">›</span></button>
-          <button class="del" data-act="del" data-id="${esc(c.id)}">刪除</button>
+          <button class="row" data-act="open" data-id="${esc(c.id)}">
+            <span class="name">${esc(c.name)}</span><span class="chev">›</span>
+          </button>
+          <button class="del" data-act="del" data-id="${esc(c.id)}" aria-label="刪除">刪除</button>
         </li>`).join('')}</ul>`
-    : '<div class="empty">尚未匯入牌組<br>點右上角「匯入」選擇 .apkg 檔</div>';
+    : `<div class="empty"><div class="ico">📚</div><p>還沒有牌組</p>
+       <p class="hint">按下方「匯入牌組」，選擇 AnkiDroid 或 Anki 匯出的 .apkg 檔</p></div>`;
+  setBar('<button class="btn primary" data-act="import">＋ 匯入牌組</button>');
 }
 
 function renderDecks() {
-  setHeader(openColl.name, '<button data-act="home">返回</button>');
   const decks = deckList(openColl.db);
+  const due = decks.reduce((s, d) => s + d.due, 0);
+  setHeader(openColl.name, { back: 'home', sub: `共 ${due} 張待複習` });
   view.innerHTML = `
     <ul class="list">${decks.map((d) => `
       <li><button class="row" data-act="deck" data-id="${d.id}">
-        <span>${esc(d.name)}</span><span class="badge">${d.due}</span></button></li>`).join('')}
-    </ul>
-    <button class="primary" data-act="add">新增卡片</button>`;
+        <span class="name">${esc(d.name)}</span>
+        <span class="badge ${d.due ? 'on' : ''}">${d.due}</span><span class="chev">›</span>
+      </button></li>`).join('')}
+    </ul>`;
+  setBar('<button class="btn primary" data-act="add">＋ 新增卡片</button>');
 }
 
 function renderReview() {
-  setHeader(openColl.name, '<button data-act="decks">返回</button>');
   const info = colInfo(openColl.db);
+  const deck = deckList(openColl.db).find((d) => d.id === currentDeck);
+  const short = (deck ? deck.name : '').split('::').pop();
   const card = nextCard(openColl.db, info.models, currentDeck, todayIdx(openColl.crt));
   currentCard = card;
+  setHeader(short || openColl.name, { back: 'decks', sub: card ? `剩餘 ${deck ? deck.due : ''} 張` : '' });
   if (!card) {
-    view.innerHTML = `<div class="empty">本次複習完成 🎉</div>
-      <button class="primary" data-act="decks">返回牌組</button>`;
+    view.innerHTML = `<div class="empty"><div class="ico">🎉</div><p>今天的複習完成了</p>
+      <p class="hint">明天再來，或新增更多卡片</p></div>`;
+    setBar('<button class="btn primary" data-act="decks">返回牌組</button>');
     return;
   }
   const model = info.models[String(card.mid)];
   const deckName = info.decks[String(currentDeck)] ? info.decks[String(currentDeck)].name : '';
   const dark = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches;
-  const doc = R.cardDoc(model, card, showAnswer, dark, deckName);
-  const grades = [[1, '重來', 'red'], [2, '困難', 'orange'], [3, '良好', 'green'], [4, '簡單', 'blue']];
-  view.innerHTML = `
-    <iframe id="cardframe" class="cardframe" sandbox="allow-scripts" title="card"></iframe>
-    ${showAnswer
-      ? `<div class="grades">${grades.map(([g, l, c]) =>
-          `<button class="g ${c}" data-act="grade" data-g="${g}">${l}</button>`).join('')}</div>`
-      : '<button class="primary" data-act="show">顯示答案</button>'}`;
-  $('#cardframe').srcdoc = doc;
+  view.innerHTML = `<div class="stage"><iframe id="cardframe" class="cardframe" sandbox="allow-scripts" title="card"></iframe></div>`;
+  $('#cardframe').srcdoc = R.cardDoc(model, card, showAnswer, dark, deckName);
+
+  if (showAnswer) {
+    const grades = [[1, '重來', 'red'], [2, '困難', 'orange'], [3, '良好', 'green'], [4, '簡單', 'blue']];
+    setBar(`<div class="grades">${grades.map(([g, l, c]) =>
+      `<button class="g ${c}" data-act="grade" data-g="${g}"><span>${l}</span><small>${fmtIvl(schedule(card, g).ivl)}</small></button>`
+    ).join('')}</div>`);
+  } else {
+    setBar('<button class="btn primary" data-act="show">顯示答案</button>');
+  }
 }
 
 // The card iframe reports its content height so it can grow/shrink (e.g. when a detail panel opens).
@@ -281,12 +316,13 @@ window.addEventListener('message', (e) => {
 });
 
 function renderAdd() {
-  setHeader('新增卡片', '<button data-act="decks">返回</button>');
+  setHeader('新增卡片', { back: 'decks', sub: openColl.name });
   const info = colInfo(openColl.db);
   const decks = deckList(openColl.db);
   const models = Object.values(info.models).filter((m) => m.type === 0);
   if (!models.length) {
-    view.innerHTML = '<div class="empty">這個牌組只有填空題型，暫不支援新增。</div>';
+    view.innerHTML = '<div class="empty"><p>這個牌組只有填空題型，暫不支援新增。</p></div>';
+    setBar('');
     return;
   }
   const basic = models.find((m) => m.name === 'Basic') || models[0];
@@ -301,12 +337,12 @@ function renderAdd() {
           `<option value="${m.id}" ${m.id === basic.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
       </label>
       <div id="fields"></div>
-      <button class="primary" type="submit">儲存</button>
     </form>`;
+  setBar('<button class="btn primary" type="submit" form="addf">儲存</button>');
   const modelOf = () => models.find((m) => String(m.id) === $('#model').value);
   const drawFields = () => {
     $('#fields').innerHTML = modelOf().flds.map((f, i) =>
-      `<label>${esc(f.name)}<textarea data-i="${i}" rows="${i === 0 ? 2 : 2}"></textarea></label>`).join('');
+      `<label>${esc(f.name)}<textarea data-i="${i}" rows="2"></textarea></label>`).join('');
   };
   drawFields();
   $('#model').onchange = drawFields;

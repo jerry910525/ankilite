@@ -1,6 +1,6 @@
 // Service worker: same-origin files are network-first (so updates show up right away when online)
 // and fall back to the cache offline. Third-party libraries (sql.js, fflate) are cache-first.
-const CACHE = 'ankilite-v3';
+const CACHE = 'ankilite-v4';
 const SHELL = ['./', 'index.html', 'render.js', 'app.js', 'style.css', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png', 'sample-basic.apkg', 'en-starter.apkg'];
 

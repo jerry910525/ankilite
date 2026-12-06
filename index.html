@@ -8,16 +8,20 @@
 <link rel="apple-touch-icon" href="icon-180.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="AnkiLite">
-<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#2563eb">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-  <h1 id="title">AnkiLite</h1>
-  <div id="actions"></div>
-</header>
-<main id="view"></main>
+<div id="app">
+  <header>
+    <button id="back" class="hbtn" hidden>‹ 返回</button>
+    <div class="ttl"><h1 id="title">AnkiLite</h1><div id="sub"></div></div>
+    <span class="hspace"></span>
+  </header>
+  <main id="view"></main>
+  <footer id="bar" hidden></footer>
+</div>
 <input type="file" id="file" accept=".apkg" hidden>
 <div id="toast" hidden></div>
 <script src="https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/sql-wasm.js"></script>
