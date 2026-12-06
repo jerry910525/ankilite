@@ -1,24 +1,30 @@
 'use strict';
 
 // AnkiLite (PWA): reads/writes AnkiDroid-compatible .apkg collections (schema 11) in the browser.
-// Libraries (loaded from jsDelivr): sql.js (SQLite in WASM), fflate (zip).
+// Libraries (loaded from jsDelivr): sql.js (SQLite in WASM), fflate (zip). Rendering: render.js.
 
 const $ = (s) => document.querySelector(s);
 const view = $('#view');
 const actions = $('#actions');
 const titleEl = $('#title');
+const R = window.AnkiRender;
 
 const IDB_NAME = 'ankilite';
 const IDB_STORE = 'collections';
 
+const SEEDS = [
+  { file: 'en-starter.apkg', key: 'ankilite-seeded-en-starter-v1', name: 'EN 入門範例（單字・文法・例句）' },
+  { file: 'sample-basic.apkg', key: 'ankilite-seeded-v2', name: '英文基礎單字（中階）' },
+];
+
 let SQL = null;          // sql.js module
 let route = { name: 'home' };
-let openColl = null;     // { id, name, db, crt, mid, decks }
+let openColl = null;     // { id, name, db, crt }
 let currentDeck = null;  // deck id
 let currentCard = null;  // card being reviewed
 let showAnswer = false;
 
-// ---------- IndexedDB (stores the .apkg collection bytes) ----------
+// ---------- IndexedDB (stores the collection bytes) ----------
 
 function idb() {
   return new Promise((resolve, reject) => {
@@ -52,42 +58,46 @@ function query(db, sql, params = []) {
 function colInfo(db) {
   const [c] = query(db, 'SELECT crt, models, decks FROM col');
   const models = JSON.parse(c.models);
-  let mid = null;
-  for (const k of Object.keys(models)) {
-    if (models[k].name === 'Basic') mid = models[k].id;
-  }
-  if (mid == null) throw new Error('此牌組沒有 Basic 筆記類型');
-  return { crt: c.crt, mid, decks: JSON.parse(c.decks) };
+  if (!Object.keys(models).length) throw new Error('牌組裡沒有任何筆記類型');
+  return { crt: c.crt, models, decks: JSON.parse(c.decks) };
 }
 
 const todayIdx = (crt) => Math.floor((Date.now() / 1000 - crt) / 86400);
 
-function deckList(db) {
-  const { crt, decks } = colInfo(db);
-  const today = todayIdx(crt);
-  return Object.entries(decks)
-    .map(([k, d]) => {
-      const id = Number(k);
-      const [{ n }] = query(db,
-        'SELECT COUNT(*) AS n FROM cards WHERE did = ? AND ((queue = 2 AND due <= ?) OR queue = 0)',
-        [id, today]);
-      return { id, name: d.name, due: n };
-    })
-    .sort((a, b) => a.name.localeCompare(b.name));
+// Cloze note types are not supported yet; keep their cards out of the review queue.
+function clozeFilter(models) {
+  const ids = Object.values(models).filter((m) => m.type === 1).map((m) => Number(m.id)).filter(Number.isFinite);
+  return ids.length ? ` AND n.mid NOT IN (${ids.join(',')})` : '';
 }
 
-function nextCard(db, did, today) {
+function deckList(db) {
+  const { crt, models, decks } = colInfo(db);
+  const today = todayIdx(crt);
+  const cz = clozeFilter(models);
+  const out = [];
+  for (const [k, d] of Object.entries(decks)) {
+    const id = Number(k);
+    const [{ total }] = query(db, 'SELECT COUNT(*) AS total FROM cards WHERE did = ?', [id]);
+    if (total === 0 && id === 1) continue; // hide the empty built-in "Default" deck
+    const [{ n }] = query(db,
+      `SELECT COUNT(*) AS n FROM cards c JOIN notes n ON n.id = c.nid
+       WHERE c.did = ? AND ((c.queue = 2 AND c.due <= ?) OR c.queue = 0)${cz}`, [id, today]);
+    out.push({ id, name: d.name, due: n });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function nextCard(db, models, did, today) {
   const rows = query(db, `
-    SELECT c.id, c.type, c.ivl, c.factor, c.lapses, n.flds
+    SELECT c.id, c.type, c.ord, c.ivl, c.factor, c.lapses, n.mid, n.flds, n.tags
     FROM cards c JOIN notes n ON n.id = c.nid
-    WHERE c.did = ? AND c.queue IN (0, 2) AND (c.queue = 0 OR c.due <= ?)
+    WHERE c.did = ? AND c.queue IN (0, 2) AND (c.queue = 0 OR c.due <= ?)${clozeFilter(models)}
     ORDER BY CASE WHEN c.queue = 2 THEN 0 ELSE 1 END, c.due
     LIMIT 1`, [did, today]);
   if (!rows.length) return null;
   const r = rows[0];
-  const f = String(r.flds).split('\u001f');
-  return { id: r.id, type: r.type, ivl: r.ivl, factor: r.factor, lapses: r.lapses,
-           front: f[0] || '', back: f[1] || '' };
+  return { id: r.id, type: r.type, ord: r.ord, ivl: r.ivl, factor: r.factor, lapses: r.lapses,
+           mid: r.mid, flds: String(r.flds).split('\u001f'), tags: r.tags };
 }
 
 // Simplified scheduler (no learning steps). grade: 1 again, 2 hard, 3 good, 4 easy.
@@ -115,30 +125,42 @@ function applyAnswer(db, card, grade, today) {
     [now, card.id, grade, ivl, card.ivl, factor, isNew ? 0 : 1]);
 }
 
-async function addNote(db, front, back, did) {
-  const { mid } = colInfo(db);
+// Adds one note of any (non-cloze) note type, plus the cards its templates call for.
+async function addNote(db, model, fields, did) {
   const now = Date.now();
   const noteId = now;
-  const cardId = now + 1;
   const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
   const guid = Array.from(crypto.getRandomValues(new Uint8Array(10)), (b) => alphabet[b % 62]).join('');
-  const d = new Uint8Array(await crypto.subtle.digest('SHA-1', new TextEncoder().encode(front)));
+  const first = R.stripHtml(fields[0]).trim();
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-1', new TextEncoder().encode(first)));
   const csum = d[0] * 16777216 + (d[1] << 16) + (d[2] << 8) + d[3];
+  const sfld = R.stripHtml(fields[model.sortf || 0]);
+
+  const req = model.req && model.req.length ? model.req : [[0, 'any', [0]]];
+  const ords = req
+    .filter(([, kind, idx]) => (kind === 'all'
+      ? idx.every((i) => !R.isEmpty(fields[i]))
+      : idx.some((i) => !R.isEmpty(fields[i]))))
+    .map(([ord]) => ord);
+  if (!ords.length) throw new Error('欄位內容不足，無法產生卡片');
+
   const [{ due }] = query(db, 'SELECT COALESCE(MAX(due), 0) + 1 AS due FROM cards WHERE queue = 0');
   db.run(`INSERT INTO notes (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
           VALUES (?, ?, ?, ?, -1, '', ?, ?, ?, 0, '')`,
-    [noteId, guid, mid, Math.floor(now / 1000), front + '\u001f' + back, front, csum]);
-  db.run(`INSERT INTO cards (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor,
-          reps, lapses, left, odue, odid, flags, data)
-          VALUES (?, ?, ?, 0, ?, -1, 0, 0, ?, 0, 0, 0, 0, 0, 0, 0, 0, '')`,
-    [cardId, noteId, did, Math.floor(now / 1000), due]);
+    [noteId, guid, model.id, Math.floor(now / 1000), fields.join('\u001f'), sfld, csum]);
+  ords.forEach((ord, k) => {
+    db.run(`INSERT INTO cards (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor,
+            reps, lapses, left, odue, odid, flags, data)
+            VALUES (?, ?, ?, ?, ?, -1, 0, 0, ?, 0, 0, 0, 0, 0, 0, 0, 0, '')`,
+      [noteId + 1 + k, noteId, did, ord, Math.floor(now / 1000), due + k]);
+  });
 }
 
 // ---------- Collections storage ----------
 
 async function persistOpen() {
   const bytes = openColl.db.export();
-  await tx('readwrite', (s) => s.put({ id: openColl.id, name: openColl.name, bytes }));
+  await tx('readwrite', (s) => s.put({ id: openColl.id, name: openColl.name, added: openColl.added, bytes }));
 }
 
 async function openCollection(id) {
@@ -146,7 +168,7 @@ async function openCollection(id) {
   if (!c) throw new Error('找不到這個牌組');
   const db = new SQL.Database(c.bytes);
   const info = colInfo(db);
-  openColl = { id: c.id, name: c.name, db, crt: info.crt, mid: info.mid };
+  openColl = { id: c.id, name: c.name, added: c.added || 0, db, crt: info.crt };
 }
 
 async function importFile(file) {
@@ -159,11 +181,11 @@ async function importFile(file) {
   const dbBytes = files[name];
   if (!dbBytes) throw new Error('不是有效的 .apkg 檔案');
   const db = new SQL.Database(dbBytes);
-  colInfo(db); // validate: must contain a Basic note type
+  colInfo(db); // validate
   db.close();
   const id = crypto.randomUUID();
   const display = file.name.replace(/\.apkg$/i, '');
-  await tx('readwrite', (s) => s.put({ id, name: display, bytes: dbBytes }));
+  await tx('readwrite', (s) => s.put({ id, name: display, added: Date.now(), bytes: dbBytes }));
 }
 
 // ---------- UI ----------
@@ -171,12 +193,6 @@ async function importFile(file) {
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
-// Strip Anki HTML to plain text (DOMParser output is inert: no scripts run).
-function toText(html) {
-  const s = String(html).replace(/<br\s*\/?>/gi, '\n');
-  return new DOMParser().parseFromString(s, 'text/html').body.textContent;
 }
 
 function setHeader(text, buttons = '') {
@@ -209,7 +225,8 @@ async function render() {
 }
 
 async function renderHome() {
-  const list = (await tx('readonly', (s) => s.getAll())) || [];
+  const list = ((await tx('readonly', (s) => s.getAll())) || [])
+    .sort((a, b) => (a.added || 0) - (b.added || 0));
   setHeader('AnkiLite', '<button data-act="import">匯入</button>');
   view.innerHTML = list.length
     ? `<ul class="list">${list.map((c) => `
@@ -228,52 +245,78 @@ function renderDecks() {
       <li><button class="row" data-act="deck" data-id="${d.id}">
         <span>${esc(d.name)}</span><span class="badge">${d.due}</span></button></li>`).join('')}
     </ul>
-    <button class="primary" data-act="add">新增基礎卡片</button>`;
+    <button class="primary" data-act="add">新增卡片</button>`;
 }
 
 function renderReview() {
   setHeader(openColl.name, '<button data-act="decks">返回</button>');
-  const card = nextCard(openColl.db, currentDeck, todayIdx(openColl.crt));
+  const info = colInfo(openColl.db);
+  const card = nextCard(openColl.db, info.models, currentDeck, todayIdx(openColl.crt));
   currentCard = card;
   if (!card) {
     view.innerHTML = `<div class="empty">本次複習完成 🎉</div>
       <button class="primary" data-act="decks">返回牌組</button>`;
     return;
   }
-  const front = esc(toText(card.front));
-  const back = esc(toText(card.back));
+  const model = info.models[String(card.mid)];
+  const deckName = info.decks[String(currentDeck)] ? info.decks[String(currentDeck)].name : '';
+  const dark = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches;
+  const doc = R.cardDoc(model, card, showAnswer, dark, deckName);
   const grades = [[1, '重來', 'red'], [2, '困難', 'orange'], [3, '良好', 'green'], [4, '簡單', 'blue']];
   view.innerHTML = `
-    <div class="card">
-      <div class="front">${front}</div>
-      ${showAnswer ? `<hr><div class="back">${back}</div>` : ''}
-    </div>
+    <iframe id="cardframe" class="cardframe" sandbox="allow-scripts" title="card"></iframe>
     ${showAnswer
       ? `<div class="grades">${grades.map(([g, l, c]) =>
           `<button class="g ${c}" data-act="grade" data-g="${g}">${l}</button>`).join('')}</div>`
       : '<button class="primary" data-act="show">顯示答案</button>'}`;
+  $('#cardframe').srcdoc = doc;
 }
 
+// The card iframe reports its content height so it can grow/shrink (e.g. when a detail panel opens).
+window.addEventListener('message', (e) => {
+  const f = $('#cardframe');
+  if (f && e.source === f.contentWindow && e.data && e.data.ankilite === 'height') {
+    f.style.height = Math.max(120, Number(e.data.h) || 0) + 'px';
+  }
+});
+
 function renderAdd() {
-  setHeader('新增基礎卡片', '<button data-act="decks">返回</button>');
+  setHeader('新增卡片', '<button data-act="decks">返回</button>');
+  const info = colInfo(openColl.db);
   const decks = deckList(openColl.db);
+  const models = Object.values(info.models).filter((m) => m.type === 0);
+  if (!models.length) {
+    view.innerHTML = '<div class="empty">這個牌組只有填空題型，暫不支援新增。</div>';
+    return;
+  }
+  const basic = models.find((m) => m.name === 'Basic') || models[0];
   view.innerHTML = `
     <form id="addf" class="form">
       <label>牌組
         <select id="deck">${decks.map((d) =>
           `<option value="${d.id}" ${d.id === currentDeck ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select>
       </label>
-      <label>正面<textarea id="front" rows="3"></textarea></label>
-      <label>背面<textarea id="back" rows="3"></textarea></label>
+      <label>筆記類型
+        <select id="model">${models.map((m) =>
+          `<option value="${m.id}" ${m.id === basic.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
+      </label>
+      <div id="fields"></div>
       <button class="primary" type="submit">儲存</button>
     </form>`;
+  const modelOf = () => models.find((m) => String(m.id) === $('#model').value);
+  const drawFields = () => {
+    $('#fields').innerHTML = modelOf().flds.map((f, i) =>
+      `<label>${esc(f.name)}<textarea data-i="${i}" rows="${i === 0 ? 2 : 2}"></textarea></label>`).join('');
+  };
+  drawFields();
+  $('#model').onchange = drawFields;
   $('#addf').onsubmit = async (e) => {
     e.preventDefault();
     try {
-      const f = $('#front').value.trim();
-      const b = $('#back').value.trim();
-      if (!f || !b) return toast('正面與背面都要填');
-      await addNote(openColl.db, f, b, Number($('#deck').value));
+      const m = modelOf();
+      const vals = Array.from(document.querySelectorAll('#fields textarea')).map((t) => t.value.trim());
+      if (!vals[0]) return toast(`「${m.flds[0].name}」不能空白`);
+      await addNote(openColl.db, m, vals, Number($('#deck').value));
       await persistOpen();
       toast('已新增');
       go({ name: 'decks' });
@@ -328,6 +371,23 @@ $('#file').addEventListener('change', async (e) => {
 
 // ---------- Boot ----------
 
+// First visit: import the built-in decks so there is something to test with.
+// Each deck is seeded once per browser; deleting it later does not bring it back.
+async function seedDefaultDecks() {
+  for (const s of SEEDS) {
+    if (localStorage.getItem(s.key)) continue;
+    try {
+      const res = await fetch(s.file);
+      if (!res.ok) continue;
+      const blob = await res.blob();
+      await importFile(new File([blob], s.name + '.apkg'));
+      localStorage.setItem(s.key, '1');
+    } catch (err) {
+      console.warn('default deck import failed', s.file, err); // not fatal: manual import still works
+    }
+  }
+}
+
 (async function boot() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
   try {
@@ -336,22 +396,6 @@ $('#file').addEventListener('change', async (e) => {
     view.innerHTML = '<div class="empty">無法載入 SQLite 元件，請檢查網路連線。</div>';
     return;
   }
-  await seedDefaultDeck();
+  await seedDefaultDecks();
   render();
 })();
-
-// First visit: import the built-in English deck so there is something to test with.
-// Only once per browser; deleting it later does not bring it back.
-async function seedDefaultDeck() {
-  if (localStorage.getItem('ankilite-seeded-v2')) return;
-  try {
-    const res = await fetch('sample-basic.apkg');
-    if (!res.ok) return;
-    const blob = await res.blob();
-    await importFile(new File([blob], '英文基礎單字（中階）.apkg'));
-    localStorage.setItem('ankilite-seeded-v2', '1');
-  } catch (err) {
-    // Not fatal: the user can still import a deck manually.
-    console.warn('default deck import failed', err);
-  }
-}
