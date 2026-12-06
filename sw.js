@@ -1,6 +1,6 @@
 // Cache-first service worker: makes AnkiLite work offline after the first visit.
 // Bump CACHE when you change any file, so returning users get the update.
-const CACHE = 'ankilite-v1';
+const CACHE = 'ankilite-v2';
 const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png', 'sample-basic.apkg'];
 

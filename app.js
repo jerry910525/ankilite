@@ -336,5 +336,22 @@ $('#file').addEventListener('change', async (e) => {
     view.innerHTML = '<div class="empty">無法載入 SQLite 元件，請檢查網路連線。</div>';
     return;
   }
+  await seedDefaultDeck();
   render();
 })();
+
+// First visit: import the built-in English deck so there is something to test with.
+// Only once per browser; deleting it later does not bring it back.
+async function seedDefaultDeck() {
+  if (localStorage.getItem('ankilite-seeded-v2')) return;
+  try {
+    const res = await fetch('sample-basic.apkg');
+    if (!res.ok) return;
+    const blob = await res.blob();
+    await importFile(new File([blob], '英文基礎單字（中階）.apkg'));
+    localStorage.setItem('ankilite-seeded-v2', '1');
+  } catch (err) {
+    // Not fatal: the user can still import a deck manually.
+    console.warn('default deck import failed', err);
+  }
+}
